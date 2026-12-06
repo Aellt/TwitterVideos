@@ -1,15 +1,12 @@
 import asyncio
 import base64
 import logging
-import math
 import os
 import re
 import tempfile
 import time
-import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 
 import yt_dlp
 from aiogram import Bot, Dispatcher, F, types
@@ -21,7 +18,7 @@ from aiogram.filters import CommandStart
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    force=True,
+    force=True,  # убирает дублирование строк в логах
 )
 logger = logging.getLogger(__name__)
 
@@ -29,14 +26,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 X_COOKIES = os.getenv("X_COOKIES")
 X_COOKIES_B64 = os.getenv("X_COOKIES_B64")
 
-MAX_FILE_SIZE = 49 * 1024 * 1024
-ALBUM_SIZE = 10
-
-# GIF в Telegram тоже ограничен размером отправляемого файла.
-# Оставляем тот же лимит, что и для видео.
-MAX_GIF_DURATION = 30  # Защита от случайной конвертации длинных роликов.
-GIF_FPS = 15
-GIF_WIDTH = 480
+MAX_FILE_SIZE = 49 * 1024 * 1024  # лимит Bot API на отправку файла
+ALBUM_SIZE = 10                   # максимум элементов в альбоме Telegram
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -47,6 +38,8 @@ dp = Dispatcher()
 
 # ---------- Подготовка cookies ----------
 
+# Одна запись Netscape cookies.txt: 7 полей, разделённых любыми пробельными
+# символами (табы, пробелы, даже переносы, если панель всё испортила).
 COOKIE_RE = re.compile(
     r"(#HttpOnly_)?(\.?[A-Za-z0-9.\-]+)\s+(TRUE|FALSE)\s+(\S+)\s+"
     r"(TRUE|FALSE)\s+(-?\d+)\s+(\S+)\s+(\S+)",
@@ -55,7 +48,7 @@ COOKIE_RE = re.compile(
 
 
 def load_raw_cookies() -> tuple[str | None, str]:
-    """Берёт cookies из X_COOKIES_B64 (приоритет) или X_COOKIES."""
+    """Берёт cookies из X_COOKIES_B64 (приоритет) или из X_COOKIES."""
     if X_COOKIES_B64 and X_COOKIES_B64.strip():
         try:
             compact = "".join(X_COOKIES_B64.split())
@@ -63,17 +56,17 @@ def load_raw_cookies() -> tuple[str | None, str]:
             return decoded, "X_COOKIES_B64"
         except Exception as e:
             logger.warning(
-                "Не удалось декодировать X_COOKIES_B64: %s",
-                type(e).__name__,
+                "Не удалось декодировать X_COOKIES_B64: %s", type(e).__name__
             )
     return X_COOKIES, "X_COOKIES"
 
 
 def prepare_cookies() -> str | None:
     """
-    Нормализует cookies Netscape, дублирует записи для x.com/twitter.com
-    и возвращает содержимое временного cookies.txt.
-    Значения cookies не записываются в логи.
+    Находит все записи cookies в тексте независимо от того, как панель
+    испортила переносы и табы, дублирует их для x.com и twitter.com
+    и возвращает содержимое Netscape cookies.txt.
+    Значения cookies никогда не попадают в логи.
     """
     raw, source = load_raw_cookies()
 
@@ -86,6 +79,7 @@ def prepare_cookies() -> str | None:
 
     raw = raw.strip().replace("\r\n", "\n").replace("\r", "\n")
 
+    # Если панель сохранила переносы или табы как буквальные \n и \t.
     if "\n" not in raw and "\\n" in raw:
         raw = raw.replace("\\n", "\n")
     if "\t" not in raw and "\\t" in raw:
@@ -110,9 +104,16 @@ def prepare_cookies() -> str | None:
     now = time.time()
 
     for m in COOKIE_RE.finditer(raw):
-        httponly, domain, subdomains, path, secure, expiry, name, value = (
-            m.groups()
-        )
+        (
+            httponly,
+            domain,
+            subdomains,
+            path,
+            secure,
+            expiry,
+            name,
+            value,
+        ) = m.groups()
 
         prefix = "#HttpOnly_" if httponly else ""
         base = domain.lstrip(".").lower()
@@ -128,6 +129,7 @@ def prepare_cookies() -> str | None:
         ]
         variants = [parts]
 
+        # Дублируем куки для второго домена (x.com <-> twitter.com).
         if base in ("x.com", "twitter.com"):
             other = "twitter.com" if base == "x.com" else "x.com"
             dot = "." if domain.startswith(".") else ""
@@ -135,14 +137,14 @@ def prepare_cookies() -> str | None:
             copy[0] = f"{prefix}{dot}{other}"
             variants.append(copy)
 
-        names.add(name)
-        if name == "auth_token":
-            try:
-                exp = int(expiry)
-                if exp and exp < now:
-                    expired_auth = True
-            except ValueError:
-                pass
+            names.add(name)
+            if name == "auth_token":
+                try:
+                    exp = int(expiry)
+                    if exp and exp < now:
+                        expired_auth = True
+                except ValueError:
+                    pass
 
         for variant in variants:
             out = "\t".join(variant)
@@ -162,26 +164,30 @@ def prepare_cookies() -> str | None:
 
     if not result_lines:
         logger.warning(
-            "Ни одной записи cookie не распознано. "
-            "Нужен формат Netscape cookies.txt (7 полей в строке)."
+            "Ни одной записи cookie не распознано. Проверь формат: "
+            "нужен Netscape cookies.txt (7 полей в строке). "
+            "Надёжнее передать файл через X_COOKIES_B64."
         )
         return None
 
     if not has_auth or not has_ct0:
         logger.warning(
-            "Нет auth_token и/или ct0 — авторизация может не сработать."
+            "Нет auth_token и/или ct0 для x.com/twitter.com — "
+            "авторизация не заработает, экспортируй cookies заново."
         )
     if expired_auth:
-        logger.warning("Срок действия auth_token истёк — нужен свежий экспорт.")
+        logger.warning(
+            "Срок действия auth_token истёк — нужен свежий экспорт."
+        )
 
     content = "# Netscape HTTP Cookie File\n" + "\n".join(result_lines) + "\n"
 
+    # Проверяем, что yt-dlp сам читает получившийся файл.
     try:
         from yt_dlp.cookies import YoutubeDLCookieJar
 
         fd, test_path = tempfile.mkstemp(
-            prefix="x_cookies_test_",
-            suffix=".txt",
+            prefix="x_cookies_test_", suffix=".txt"
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
@@ -225,6 +231,7 @@ def is_x_url(url: str) -> bool:
     try:
         parsed = urlparse(url.strip())
         host = (parsed.hostname or "").lower()
+
         return (
             parsed.scheme in ("http", "https")
             and (
@@ -238,161 +245,88 @@ def is_x_url(url: str) -> bool:
         return False
 
 
-# ---------- Вспомогательные функции yt-dlp ----------
+# ---------- Определение GIF ----------
 
-def make_ydl_options(folder: str, output_template: str) -> dict:
-    options = {
-        "format": "best[ext=mp4]/best",
-        "outtmpl": output_template,
-        "noplaylist": False,
-        "quiet": True,
-        "no_warnings": False,
-        "logger": logger,
-        "socket_timeout": 30,
-        "retries": 3,
-        "fragment_retries": 3,
-        "overwrites": True,
-    }
-
-    if COOKIES_CONTENT:
-        fd, cookies_path = tempfile.mkstemp(
-            prefix="x_cookies_",
-            suffix=".txt",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                f.write(COOKIES_CONTENT)
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-
-        options["cookiefile"] = cookies_path
-        # Сохраняем путь, чтобы удалить его после завершения загрузки.
-        options["_temporary_cookie_path"] = cookies_path
-
-    return options
-
-
-def get_tweet_id(url: str) -> str | None:
-    """Извлекает ID публикации X из ссылки."""
-    match = re.search(r"/status(?:es)?/(\d+)", url)
-    return match.group(1) if match else None
-
-
-def get_x_media_types(url: str) -> list[str] | None:
+def entry_is_gif(entry: dict) -> bool:
     """
-    Получает типы вложений публикации через публичный syndication endpoint X.
-    Для GIF X возвращает тип animated_gif, хотя сам файл отдаётся как MP4.
-
-    Если endpoint недоступен или формат ответа изменился, возвращает None.
+    GIF в X — это короткий MP4 без звука на video.twimg.com/tweet_video/.
+    Признак №1: в URL есть tweet_video.
+    Признак №2: yt-dlp явно сообщил, что аудио нет (acodec == "none").
+    Значение None (кодек неизвестен) GIF-ом не считаем, чтобы обычные
+    видео со звуком не уходили как анимации.
     """
-    tweet_id = get_tweet_id(url)
-    if not tweet_id:
-        return None
+    candidates = [entry] + list(entry.get("requested_formats") or [])
+    candidates += list(entry.get("formats") or [])
 
-    # Токен формируется из ID публикации; endpoint не требует API-ключа.
-    token_value = (int(tweet_id) / 1e15) * math.pi
-    token = base36_token(token_value)
+    for item in candidates:
+        if "tweet_video" in (item.get("url") or ""):
+            return True
 
-    endpoint = (
-        "https://cdn.syndication.twimg.com/tweet-result"
-        f"?id={tweet_id}&lang=en&token={token}"
-    )
-    request = Request(
-        endpoint,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/json",
-        },
-    )
-
-    try:
-        with urlopen(request, timeout=15) as response:
-            import json
-            data = json.loads(response.read().decode("utf-8"))
-
-        media_details = data.get("mediaDetails") or []
-        media_types = [
-            str(media.get("type", "")).lower()
-            for media in media_details
-            if isinstance(media, dict)
-        ]
-
-        logger.info(
-            "Типы медиа X получены: %s",
-            media_types if media_types else "медиа не найдены",
-        )
-        return media_types
-
-    except Exception as e:
-        logger.warning(
-            "Не удалось получить типы медиа из X: %s: %s",
-            type(e).__name__,
-            e,
-        )
-        return None
+    return entry.get("acodec") == "none" and bool(entry.get("vcodec"))
 
 
-def base36_token(value: float) -> str:
-    """Переводит положительное число с плавающей точкой в base36."""
-    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
-    if value == 0:
-        return "0"
+# ---------- Скачивание видео ----------
 
-    integer_part = int(value)
-    fraction_part = value - integer_part
-
-    integer_chars = ""
-    while integer_part:
-        integer_part, remainder = divmod(integer_part, 36)
-        integer_chars = alphabet[remainder] + integer_chars
-
-    fraction_chars = []
-    # Токен X использует строковое представление base36 с удалением
-    # нулей и точки, поэтому генерируем достаточно знаков дробной части.
-    for _ in range(18):
-        fraction_part *= 36
-        digit = int(fraction_part)
-        fraction_chars.append(alphabet[digit])
-        fraction_part -= digit
-
-    return (integer_chars or "0") + "".join(fraction_chars).rstrip("0")
-
-
-def is_animated_gif(media_type: str | None) -> bool:
-    return (media_type or "").lower() == "animated_gif"
-
-
-def download_media(url: str, folder: str) -> list[dict]:
-    """
-    Скачивает медиафайлы и возвращает элементы вида:
-    {"path": Path(...), "is_gif": bool}
-    """
+def download_videos(url: str, folder: str) -> list[tuple[Path, bool]]:
+    """Скачивает все видео поста, возвращает [(файл, is_gif), ...] по порядку."""
+    # autonumber гарантирует уникальные имена и сохраняет порядок видео.
     output_template = str(
         Path(folder) / "%(autonumber)05d_%(id)s.%(ext)s"
     )
-    media_types = get_x_media_types(url)
-    options = make_ydl_options(folder, output_template)
-    cookies_path = options.pop("_temporary_cookie_path", None)
+    cookies_path = None
 
     try:
+        ydl_opts = {
+            "format": "best[ext=mp4]/best",
+            "outtmpl": output_template,
+            "noplaylist": False,    # скачиваем все видео поста, не только первое
+            "quiet": True,
+            "no_warnings": False,
+            "logger": logger,
+            "socket_timeout": 30,
+            "retries": 3,
+            "fragment_retries": 3,
+            "overwrites": True,
+        }
+
+        # Передаём cookies через временный файл Netscape.
+        if COOKIES_CONTENT:
+            fd, cookies_path = tempfile.mkstemp(
+                prefix="x_cookies_",
+                suffix=".txt",
+            )
+            try:
+                with os.fdopen(
+                    fd, "w", encoding="utf-8", newline="\n"
+                ) as cookies_file:
+                    cookies_file.write(COOKIES_CONTENT)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+
+            ydl_opts["cookiefile"] = cookies_path
+
         logger.info(
-            "Начинаю загрузку. Авторизация cookies: %s",
+            "Начинаю загрузку видео. Авторизация cookies: %s",
             "включена" if COOKIES_CONTENT else "отсутствует",
         )
 
-        with yt_dlp.YoutubeDL(options) as ydl:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
-        if not info:
-            raise RuntimeError("yt-dlp не вернул информацию о публикации.")
+        # Один пост может содержать несколько видео (playlist).
+        if info and info.get("_type") == "playlist":
+            entries = info.get("entries") or []
+        else:
+            entries = [info] if info else []
+        entries = [e for e in entries if e]
 
+        gif_flags = [entry_is_gif(e) for e in entries]
+
+        # Ищем только результат загрузки в нашей временной папке.
         files = sorted(
             (
                 path
@@ -405,31 +339,28 @@ def download_media(url: str, folder: str) -> list[dict]:
         )
 
         if not files:
-            raise RuntimeError("yt-dlp завершился, но медиафайл не найден.")
+            raise RuntimeError("yt-dlp завершился, но видеофайл не найден.")
 
-        # Сопоставляем скачанные файлы с mediaDetails в исходном порядке.
-        # Если X не вернул тип медиа, безопасно считаем файл обычным видео.
-        result = []
-
-        for index, path in enumerate(files):
-            media_type = (
-                media_types[index]
-                if media_types and index < len(media_types)
-                else None
+        # Сопоставляем по порядку; если длины не совпали — всё считаем видео.
+        if len(gif_flags) != len(files):
+            logger.warning(
+                "Число записей (%d) не совпало с числом файлов (%d), "
+                "GIF не определяю.",
+                len(gif_flags),
+                len(files),
             )
-            result.append({
-                "path": path,
-                "is_gif": is_animated_gif(media_type),
-            })
+            gif_flags = [False] * len(files)
 
         logger.info(
-            "Медиа загружено: файлов=%d, GIF=%d",
-            len(result),
-            sum(1 for item in result if item["is_gif"]),
+            "Загружено: файлов=%d, размеры=%s, gif=%s",
+            len(files),
+            [path.stat().st_size for path in files],
+            gif_flags,
         )
-        return result
+        return list(zip(files, gif_flags))
 
     finally:
+        # Не оставляем временный файл авторизации.
         if cookies_path:
             try:
                 os.remove(cookies_path)
@@ -437,98 +368,44 @@ def download_media(url: str, folder: str) -> list[dict]:
                 logger.warning("Не удалось удалить временный файл cookies.")
 
 
-# ---------- Конвертация MP4 в GIF ----------
-
-def convert_video_to_gif(video_path: Path, folder: str) -> Path:
-    """
-    Конвертирует MP4 в GIF с оптимизированной палитрой.
-    Требуется установленный FFmpeg (ffmpeg должен быть доступен в PATH).
-    """
-    gif_path = Path(folder) / f"{video_path.stem}.gif"
-
-    # Длительность проверяем через ffprobe, чтобы не запускать
-    # неограниченную конвертацию больших роликов.
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(video_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-
-    try:
-        duration = float(probe.stdout.strip())
-    except ValueError:
-        duration = 0
-
-    if duration and duration > MAX_GIF_DURATION:
-        raise RuntimeError(
-            f"GIF-анимация слишком длинная для конвертации ({duration:.1f} с)."
-        )
-
-    filters = (
-        f"fps={GIF_FPS},"
-        f"scale={GIF_WIDTH}:-1:flags=lanczos,"
-        "split[s0][s1];"
-        "[s0]palettegen=stats_mode=diff[p];"
-        "[s1][p]paletteuse=dither=bayer"
-    )
-
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i", str(video_path),
-            "-vf", filters,
-            "-loop", "0",
-            str(gif_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=180,
-    )
-
-    if not gif_path.exists() or gif_path.stat().st_size == 0:
-        raise RuntimeError("FFmpeg не создал GIF-файл.")
-
-    return gif_path
-
-
 # ---------- Отправка в Telegram ----------
 
-async def send_media(message: types.Message, media_items: list[dict]) -> None:
-    """
-    Отправляет обычные видео как видео, а распознанные GIF — как анимации.
-    Смешанные типы отправляются отдельными сообщениями, поскольку Telegram
-    не поддерживает GIF-анимации и видео в одном медиагрупповом альбоме
-    через единый тип InputMedia.
-    """
-    caption_used = False
+async def send_videos(
+    message: types.Message, items: list[tuple[Path, bool]]
+) -> None:
+    """GIF — как анимации по одной, обычные видео — одним видео или альбомами."""
+    gifs = [path for path, is_gif in items if is_gif]
+    videos = [path for path, is_gif in items if not is_gif]
+    first = True
 
-    for item in media_items:
-        path: Path = item["path"]
-        is_gif = item["is_gif"]
-        caption = None if caption_used else "Готово!"
+    # answer_animation нельзя положить в альбом вместе с видео,
+    # поэтому GIF отправляются отдельными сообщениями.
+    for path in gifs:
+        await message.answer_animation(
+            animation=types.FSInputFile(str(path)),
+            caption="Готово!" if first else None,
+        )
+        first = False
 
-        if is_gif:
-            await message.answer_animation(
-                animation=types.FSInputFile(str(path)),
+    for start in range(0, len(videos), ALBUM_SIZE):
+        chunk = videos[start:start + ALBUM_SIZE]
+        caption = "Готово!" if first else None
+        first = False
+
+        if len(chunk) == 1:
+            await message.answer_video(
+                video=types.FSInputFile(str(chunk[0])),
                 caption=caption,
             )
         else:
-            await message.answer_video(
-                video=types.FSInputFile(str(path)),
-                caption=caption,
-            )
-
-        caption_used = True
+            media = [
+                types.InputMediaVideo(
+                    media=types.FSInputFile(str(path)),
+                    caption=caption if index == 0 else None,
+                )
+                for index, path in enumerate(chunk)
+            ]
+            await message.answer_media_group(media=media)
 
 
 # ---------- Команды Telegram ----------
@@ -550,77 +427,46 @@ async def download_video_handler(message: types.Message):
         )
         return
 
-    status_msg = await message.answer("Скачиваю медиа, подожди...")
+    status_msg = await message.answer("Скачиваю видео, подожди...")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="x_media_") as temp_dir:
-            media_items = await asyncio.to_thread(
-                download_media,
-                url,
-                temp_dir,
+        with tempfile.TemporaryDirectory(prefix="x_video_") as temp_dir:
+            files = await asyncio.to_thread(
+                download_videos, url, temp_dir
             )
 
-            sendable = []
-            skipped = 0
-
-            for item in media_items:
-                path = item["path"]
-
-                if item["is_gif"]:
-                    try:
-                        gif_path = await asyncio.to_thread(
-                            convert_video_to_gif,
-                            path,
-                            temp_dir,
-                        )
-                        if gif_path.stat().st_size <= MAX_FILE_SIZE:
-                            sendable.append({
-                                "path": gif_path,
-                                "is_gif": True,
-                            })
-                        else:
-                            skipped += 1
-                    except Exception:
-                        logger.exception(
-                            "Не удалось преобразовать %s в GIF; "
-                            "отправляю исходное видео.",
-                            path.name,
-                        )
-                        if path.stat().st_size <= MAX_FILE_SIZE:
-                            sendable.append({
-                                "path": path,
-                                "is_gif": False,
-                            })
-                        else:
-                            skipped += 1
-                else:
-                    if path.stat().st_size <= MAX_FILE_SIZE:
-                        sendable.append(item)
-                    else:
-                        skipped += 1
+            sendable = [
+                (path, is_gif)
+                for path, is_gif in files
+                if path.stat().st_size <= MAX_FILE_SIZE
+            ]
+            skipped = len(files) - len(sendable)
 
             if not sendable:
                 await status_msg.edit_text(
-                    "Не удалось отправить медиа: файлы превышают лимит "
-                    "49 МБ или не были скачаны."
+                    "Видео слишком большое для отправки "
+                    "этим ботом через стандартный Telegram Bot API."
                 )
                 return
 
             await status_msg.edit_text(
-                f"Отправляю медиа ({len(sendable)} шт.)..."
+                f"Отправляю видео ({len(sendable)} шт.)..."
+                if len(sendable) > 1
+                else "Отправляю видео..."
             )
 
-            await send_media(message, sendable)
+            await send_videos(message, sendable)
 
             if skipped:
                 await message.answer(
-                    f"Пропущено файлов: {skipped} "
-                    "(размер превышает лимит 49 МБ)."
+                    f"Пропущено видео: {skipped} (больше 49 МБ, "
+                    "не помещаются в лимит Telegram Bot API)."
                 )
 
         await status_msg.delete()
 
     except Exception as e:
+        # Текст ошибки yt-dlp не содержит cookies, его безопасно логировать.
         error_text = str(e)
         logger.error(
             "Обработка ссылки завершилась ошибкой: %s: %s",
@@ -630,12 +476,12 @@ async def download_video_handler(message: types.Message):
 
         if "No video could be found" in error_text:
             user_text = (
-                "В этой публикации не найдено видео. Возможно, X не отдаёт "
+                "В этом посте не найдено видео. Возможно, X не отдаёт "
                 "его без авторизации — проверь cookies в логах хостинга."
             )
         else:
             user_text = (
-                "Не удалось скачать медиа. Проверь ссылку и попробуй ещё раз. "
+                "Не удалось скачать видео. Проверь ссылку и попробуй ещё раз. "
                 "Если ошибка повторяется, проверь логи хостинга."
             )
 
